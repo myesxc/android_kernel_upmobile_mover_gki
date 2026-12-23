@@ -188,10 +188,12 @@ jobs:
           export BUILD_CONFIG="common/build.config.gki.aarch64"
           build/build.sh 2>&1 | tee "${GITHUB_WORKSPACE}/kernel_build.log"
           grep -E -- "-- (KernelSU version|SUSFS_VERSION):" "${GITHUB_WORKSPACE}/kernel_build.log" || true
-          if grep -q "preinit disabled" "${GITHUB_WORKSPACE}/kernel_build.log"; then
-            echo "ERROR: KernelSU built-in preinit runner was disabled (missing UAPI headers_install)!"
+          if [ ! -f "${GKI_WORK}/out/android12-5.10/common/drivers/kernelsu/preinit/blob.o" ] || \
+             [ ! -f "${GKI_WORK}/out/android12-5.10/common/drivers/kernelsu/preinit/runner.elf" ]; then
+            echo "ERROR: KernelSU built-in preinit runner (runner.elf / blob.o) was not compiled!"
             exit 1
           fi
+          echo "[OK] Verified KernelSU built-in preinit runner.elf & blob.o compiled!"
           if grep -q "KSU_GIT_VERSION not defined" "${GITHUB_WORKSPACE}/kernel_build.log"; then
             echo "ERROR: KernelSU git version detection failed!"
             exit 1

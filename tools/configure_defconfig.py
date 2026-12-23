@@ -25,7 +25,7 @@ DESIRED_CONFIGS = [
     ("CONFIG_KSU_SUSFS_SUS_SU", "n"),
 ]
 
-HEADERS_INSTALL_HOOK = 'POST_DEFCONFIG_CMDS="(cd ${KERNEL_DIR} && make \\"${TOOL_ARGS[@]}\\" O=${OUT_DIR} \\"${MAKE_ARGS[@]}\\" headers_install)"'
+HEADERS_INSTALL_HOOK = "POST_DEFCONFIG_CMDS='make -C ${ROOT_DIR}/${KERNEL_DIR} ARCH=arm64 LLVM=1 LLVM_IAS=1 O=${OUT_DIR} headers_install'"
 
 def main():
     ap = argparse.ArgumentParser()
