@@ -1,0 +1,281 @@
+name: Build GKI 5.10 KernelSU + SUSFS (Up_Mobile Mover Edition)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      KERNEL_MANIFEST_BRANCH:
+        description: 'Google GKI Manifest 分支'
+        required: true
+        default: 'common-android12-5.10-2026-10'
+      KERNEL_COMMIT:
+        description: 'kernel/common 提交前缀 (4df93cf4113d = 官方 5.10.269, HEAD = 分支最新)'
+        required: true
+        default: '4df93cf4113d'
+      KSU_REF:
+        description: 'tiann/KernelSU 提交或分支 (latest = main 最新提交)'
+        required: true
+        default: 'a142d89611cdc1accbb633da050fee30673f4a2b'
+      SUSFS_BRANCH:
+        description: 'simonpunk/susfs4ksu 分支'
+        required: true
+        default: 'gki-android12-5.10'
+      SUSFS_REF:
+        description: 'susfs4ksu 提交 (6f9968f2 = v2.4.0 最新验证提交, latest = 分支最新)'
+        required: true
+        default: '6f9968f20f0afa11a21f40ed159262c3b3881c73'
+      LTO_MODE:
+        description: 'Clang LTO 模式 (原厂与官方 GKI 标准为 full)'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - 'full'
+          - 'thin'
+      CREATE_RELEASE:
+        description: '构建并通过 KMI CRC 门禁后自动发布到 GitHub Releases'
+        required: true
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    name: Build 5.10 GKI + KernelSU + SUSFS (MT6895 Mover)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      CI_REPO: ${{ github.workspace }}/ci_repo
+      GKI_WORK: ${{ github.workspace }}/gki_src
+      KERNEL_MANIFEST_BRANCH: ${{ inputs.KERNEL_MANIFEST_BRANCH || 'common-android12-5.10-2026-10' }}
+      KERNEL_COMMIT: ${{ inputs.KERNEL_COMMIT || '4df93cf4113d' }}
+      KSU_REF: ${{ inputs.KSU_REF || 'a142d89611cdc1accbb633da050fee30673f4a2b' }}
+      SUSFS_BRANCH: ${{ inputs.SUSFS_BRANCH || 'gki-android12-5.10' }}
+      SUSFS_REF: ${{ inputs.SUSFS_REF || '6f9968f20f0afa11a21f40ed159262c3b3881c73' }}
+      LTO_MODE: ${{ inputs.LTO_MODE || 'full' }}
+
+    steps:
+      - name: Checkout Mover Kernel CI Repo
+        uses: actions/checkout@v4
+        with:
+          path: ci_repo
+
+      - name: Pre-flight Verify Repo Assets (Pure Ramdisk, AVB0, 2372 KMI CRCs)
+        run: python3 "${CI_REPO}/tools/verify_kmi_and_pack_boot.py" --self-check "${CI_REPO}/prebuilt"
+
+      - name: Free Runner Disk Space & Configure 16G Swap (for LTO=full)
+        run: |
+          echo "=== Disk & Memory BEFORE cleanup ==="
+          df -h
+          free -h
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /usr/local/.ghcup \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/aws-cli \
+            /usr/local/google-cloud-sdk
+          sudo docker image prune -af || true
+          if [ "$(free -g | awk '/^Swap:/ {print $2}')" -lt 14 ]; then
+            sudo fallocate -l 16G /swapfile_gki || sudo dd if=/dev/zero of=/swapfile_gki bs=1M count=16384
+            sudo chmod 600 /swapfile_gki
+            sudo mkswap /swapfile_gki
+            sudo swapon /swapfile_gki
+          fi
+          echo "=== Disk & Memory AFTER cleanup ==="
+          df -h
+          free -h
+
+      - name: Install Kernel Build Dependencies & Repo Tool
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            bc bison build-essential ccache curl flex git git-lfs gnupg gperf \
+            libelf-dev liblz4-tool libncurses5-dev libssl-dev libxml2-utils \
+            lzop python3 python-is-python3 rsync unzip wget xz-utils zip zlib1g-dev
+          sudo mkdir -p /usr/local/bin
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync Google GKI Common Kernel (${{ env.KERNEL_MANIFEST_BRANCH }})
+        shell: /bin/bash -eo pipefail {0}
+        run: |
+          mkdir -p "${GKI_WORK}"
+          cd "${GKI_WORK}"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "${KERNEL_MANIFEST_BRANCH}" --depth=1
+          repo sync -c -j4 --no-tags --no-clone-bundle --optimized-fetch
+          if [ -n "${KERNEL_COMMIT}" ] && [ "${KERNEL_COMMIT}" != "HEAD" ]; then
+            CUR_SHA=$(git -C common rev-parse HEAD)
+            if [[ "${CUR_SHA}" != "${KERNEL_COMMIT}"* ]]; then
+              echo "[+] Fetching branch history to resolve commit ${KERNEL_COMMIT}..."
+              COMMON_BRANCH="${KERNEL_MANIFEST_BRANCH#common-}"
+              git -C common fetch --depth=150 aosp "${COMMON_BRANCH}" || git -C common fetch --unshallow aosp || true
+              git -C common checkout "${KERNEL_COMMIT}"
+            fi
+          fi
+          ACTUAL_SHA=$(git -C common rev-parse --short=12 HEAD)
+          echo "ACTUAL_KERNEL_SHA=${ACTUAL_SHA}" >> "$GITHUB_ENV"
+          echo "[+] Checked out kernel/common @ ${ACTUAL_SHA}"
+          df -h
+
+      - name: Integrate Latest KernelSU & SUSFS + Mover V4L2 Camera Fix
+        shell: /bin/bash -eo pipefail {0}
+        run: |
+          cd "${GKI_WORK}"
+
+          echo "=== 1. Clone Full KernelSU History (for accurate KSU_VERSION) ==="
+          git clone https://github.com/tiann/KernelSU.git "${GKI_WORK}/KernelSU"
+          if [ "${KSU_REF}" != "latest" ]; then
+            git -C "${GKI_WORK}/KernelSU" checkout "${KSU_REF}"
+          fi
+          KSU_COMMIT_SHORT=$(git -C "${GKI_WORK}/KernelSU" rev-parse --short=8 HEAD)
+          KSU_GIT_COUNT=$(git -C "${GKI_WORK}/KernelSU" rev-list --count HEAD)
+          KSU_VER_CODE=$((30000 + KSU_GIT_COUNT))
+          KSU_DESC=$(git -C "${GKI_WORK}/KernelSU" describe --tags --always | tr -cd 'A-Za-z0-9._-')
+          echo "KSU_COMMIT_SHORT=${KSU_COMMIT_SHORT}" >> "$GITHUB_ENV"
+          echo "KSU_VER_CODE=${KSU_VER_CODE}" >> "$GITHUB_ENV"
+          echo "KSU_DESC=${KSU_DESC}" >> "$GITHUB_ENV"
+          echo "[+] KernelSU: ${KSU_DESC} (versionCode=${KSU_VER_CODE})"
+
+          echo "=== 2. Link KernelSU into common/drivers/kernelsu ==="
+          ln -sfn ../../KernelSU/kernel "${GKI_WORK}/common/drivers/kernelsu"
+          grep -q "kernelsu" "${GKI_WORK}/common/drivers/Makefile" || \
+            printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> "${GKI_WORK}/common/drivers/Makefile"
+          grep -q 'drivers/kernelsu/Kconfig' "${GKI_WORK}/common/drivers/Kconfig" || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "${GKI_WORK}/common/drivers/Kconfig"
+
+          echo "=== 3. Clone simonpunk/susfs4ksu (${SUSFS_BRANCH}) ==="
+          git clone -b "${SUSFS_BRANCH}" https://gitlab.com/simonpunk/susfs4ksu.git "${GKI_WORK}/susfs4ksu"
+          if [ "${SUSFS_REF}" != "latest" ]; then
+            git -C "${GKI_WORK}/susfs4ksu" checkout "${SUSFS_REF}"
+          fi
+          SUSFS_COMMIT_SHORT=$(git -C "${GKI_WORK}/susfs4ksu" rev-parse --short=8 HEAD)
+          SUSFS_VER=$(grep -E '^#define SUSFS_VERSION' "${GKI_WORK}/susfs4ksu/kernel_patches/include/linux/susfs.h" | awk '{print $3}' | tr -d '"' | tr -cd 'A-Za-z0-9._-')
+          echo "SUSFS_COMMIT_SHORT=${SUSFS_COMMIT_SHORT}" >> "$GITHUB_ENV"
+          echo "SUSFS_VER=${SUSFS_VER}" >> "$GITHUB_ENV"
+          echo "[+] SUSFS: ${SUSFS_VER} (${SUSFS_COMMIT_SHORT})"
+
+          echo "=== 4. Apply SUSFS Patches to KernelSU & common ==="
+          cp -v "${GKI_WORK}/susfs4ksu/kernel_patches/fs/"* "${GKI_WORK}/common/fs/"
+          cp -v "${GKI_WORK}/susfs4ksu/kernel_patches/include/linux/"* "${GKI_WORK}/common/include/linux/"
+
+          git -C "${GKI_WORK}/KernelSU" apply --verbose "${GKI_WORK}/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+          patch -d "${GKI_WORK}/common" -p1 --forward < "${GKI_WORK}/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+
+          echo "=== 5. Apply Up_Mobile Mover Edition V4L2 Multi-Camera Crash Fix ==="
+          python3 "${CI_REPO}/tools/patch_v4l2_mtk_camera.py" "${GKI_WORK}/common/drivers/media/v4l2-core/v4l2-ctrls.c"
+
+          echo "=== 6. Configure gki_defconfig, UAPI headers_install Hook & Clean Localversion ==="
+          python3 "${CI_REPO}/tools/configure_defconfig.py" \
+            --defconfig "${GKI_WORK}/common/arch/arm64/configs/gki_defconfig" \
+            --ksu-kconfig "${GKI_WORK}/KernelSU/kernel/Kconfig" \
+            --build-config "${GKI_WORK}/common/build.config.gki" \
+            --setlocalversion "${GKI_WORK}/common/scripts/setlocalversion"
+
+      - name: Compile Android 12-5.10 GKI Kernel (LTO=${{ env.LTO_MODE }})
+        shell: /bin/bash -eo pipefail {0}
+        run: |
+          cd "${GKI_WORK}"
+          export LTO="${LTO_MODE}"
+          export BUILD_CONFIG="common/build.config.gki.aarch64"
+          build/build.sh 2>&1 | tee "${GITHUB_WORKSPACE}/kernel_build.log"
+          grep -E -- "-- (KernelSU version|SUSFS_VERSION):" "${GITHUB_WORKSPACE}/kernel_build.log" || true
+          if grep -q "preinit disabled" "${GITHUB_WORKSPACE}/kernel_build.log"; then
+            echo "ERROR: KernelSU built-in preinit runner was disabled (missing UAPI headers_install)!"
+            exit 1
+          fi
+          if grep -q "KSU_GIT_VERSION not defined" "${GITHUB_WORKSPACE}/kernel_build.log"; then
+            echo "ERROR: KernelSU git version detection failed!"
+            exit 1
+          fi
+
+      - name: Audit 2,372 Closed-Source KMI Symbol CRCs & Pack 64MiB Mover Boot v4 Image
+        shell: /bin/bash -eo pipefail {0}
+        run: |
+          DIST_DIR="${GKI_WORK}/out/android12-5.10/dist"
+          if [ ! -f "${DIST_DIR}/Image" ]; then
+            DIST_DIR=$(dirname "$(find "${GKI_WORK}/out" -name Image -type f | head -n 1)")
+          fi
+          echo "[+] Found compiled kernel Image in: ${DIST_DIR}"
+          ls -lh "${DIST_DIR}"
+
+          RELEASE_DIR="${GITHUB_WORKSPACE}/release_out"
+          mkdir -p "${RELEASE_DIR}"
+
+          BOOT_OUT_NAME="mover_boot_5.10_${KSU_DESC}_susfs_${SUSFS_VER}_v4l2fix.img"
+          python3 "${CI_REPO}/tools/verify_kmi_and_pack_boot.py" \
+            --image "${DIST_DIR}/Image" \
+            --prebuilt-dir "${CI_REPO}/prebuilt" \
+            --out-boot "${RELEASE_DIR}/${BOOT_OUT_NAME}" \
+            --out-gz "${RELEASE_DIR}/Image.gz" \
+            --out-report "${RELEASE_DIR}/KMI_CRC_AUDIT_REPORT.txt"
+
+          cp -v "${DIST_DIR}/Image" "${RELEASE_DIR}/Image"
+
+          echo "=== Package matching susfs4ksu KernelSU Module ZIP ==="
+          MOD_DIR="${GKI_WORK}/susfs4ksu/ksu_module_susfs"
+          if [ -d "${MOD_DIR}" ]; then
+            (cd "${MOD_DIR}" && zip -r9 "${RELEASE_DIR}/susfs4ksu-module-${SUSFS_VER}-${SUSFS_COMMIT_SHORT}.zip" .)
+          fi
+
+          echo "=== Download Official Signed KernelSU Manager APK ==="
+          KSU_LATEST_TAG=$(git -C "${GKI_WORK}/KernelSU" describe --abbrev=0 --tags)
+          APK_URL=$(curl -fsSL "https://api.github.com/repos/tiann/KernelSU/releases/tags/${KSU_LATEST_TAG}" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if a['name'].endswith('.apk')), ''))" || true)
+          if [ -n "${APK_URL}" ]; then
+            curl -fL "${APK_URL}" -o "${RELEASE_DIR}/$(basename "${APK_URL}")" || true
+          fi
+
+          cd "${RELEASE_DIR}"
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          echo "BUILD_DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+          echo "RELEASE_DIR=${RELEASE_DIR}" >> "$GITHUB_ENV"
+          echo "BOOT_OUT_NAME=${BOOT_OUT_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Kernel & Mover Boot Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mover-GKI-5.10-KSU-SUSFS-${{ github.run_id }}
+          path: ${{ env.RELEASE_DIR }}/*
+          retention-days: 14
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-error-log-${{ github.run_id }}
+          path: ${{ github.workspace }}/kernel_build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: success() && (github.event_name == 'push' || inputs.CREATE_RELEASE)
+        uses: softprops/action-gh-release@v2
+        with:
+          name: GKI 5.10 (${{ env.ACTUAL_KERNEL_SHA }}) + KernelSU ${{ env.KSU_DESC }} + SUSFS ${{ env.SUSFS_VER }} — Mover Edition (${{ env.BUILD_DATE }} #${{ github.run_number }})
+          tag_name: gki-susfs-${{ env.BUILD_DATE }}-${{ github.run_number }}
+          files: ${{ env.RELEASE_DIR }}/*
+          body: |
+            ### Up_Mobile Mover Edition (`MT6895`) — GKI `android12-5.10` + KernelSU + SUSFS
+            - **Kernel Commit**: `${{ env.ACTUAL_KERNEL_SHA }}` (`${{ env.KERNEL_MANIFEST_BRANCH }}`, `LTO=${{ env.LTO_MODE }}`)
+            - **KernelSU**: `${{ env.KSU_DESC }}` (`versionCode=${{ env.KSU_VER_CODE }}`, Built-in `CONFIG_KSU=y` with embedded `preinit` runner)
+            - **SUSFS**: `${{ env.SUSFS_VER }}` (`${{ env.SUSFS_COMMIT_SHORT }}`, branch `${{ env.SUSFS_BRANCH }}`)
+            - **Device Fixes & Safety Gates**:
+              - C-level `v4l2_ctrl_request_complete()` null-object early-return fix for MediaTek `mtk_aie.ko` multi-camera ISP Request API.
+              - **100% KMI Symbol CRC Verified**: All **2,372** `vmlinux` symbols imported across the device's **395** closed-source `.ko` modules verified `mismatch=0` prior to packaging.
+              - **KeyMint Rollback Safe**: Boot Header v4 locked to `os_version=12.0.0`, `os_patch_level=2023-02` (`0x18000172`), pure stock generic ramdisk (`1,380,092` B), salted `AVB0` + 64-byte `AVBf` footer (`67,108,864` bytes).
+            - **Fastboot Flash Command**:
+              ```bash
+              fastboot flash boot_a ${{ env.BOOT_OUT_NAME }}
+              fastboot reboot
+              ```
